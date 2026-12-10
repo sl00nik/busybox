@@ -279,7 +279,7 @@
 //usage:     "\n	-i		Inetd mode"
 //usage:     "\n	-f		Run in foreground"
 //usage:     "\n	-v[v]		Verbose"
-//usage:     "\n	-p [IP:]PORT	Bind to IP:PORT (default *:"STR(CONFIG_FEATURE_HTTPD_PORT_DEFAULT)")"
+//usage:     "\n	-p [IP:]PORT	Bind to IP:PORT (default "STR(CONFIG_FEATURE_HTTPD_PORT_DEFAULT)")"
 //usage:     "\n	-M NUM		Pause if NUM connections are open (default 256)"
 //usage:	IF_FEATURE_HTTPD_CGI(
 //usage:     "\n	-K NUM		Kill CGIs after NUM seconds")
@@ -2335,8 +2335,8 @@ static void prepare_write_timeout(void)
 /*
  * Handle an incoming http request and exit.
  */
-static void handle_incoming_and_exit(const len_and_sockaddr *fromAddr) NORETURN;
-static void handle_incoming_and_exit(const len_and_sockaddr *fromAddr)
+static void handle_incoming_and_exit(const len_and_sockaddr_large *fromAddr) NORETURN;
+static void handle_incoming_and_exit(const len_and_sockaddr_large *fromAddr)
 {
 	struct stat sb;
 	char *urlcopy;
@@ -2468,10 +2468,6 @@ static void handle_incoming_and_exit(const len_and_sockaddr *fromAddr)
 		cgi_io_loop_and_exit(proxy_fd, proxy_fd);
 	}
 #endif
-	/* We don't support http2 "*" URI, enforce "/URI" form */
-	if (urlp[0] != '/')
-		send_headers_and_exit(HTTP_BAD_REQUEST);
-
 	/* Determine METHOD of request (GET/POST/...). Case-sensitive (rfc7230,rfc9110) */
 	prequest = request_GET;
 	if (strcmp(iobuf, prequest) == 0)
@@ -2498,53 +2494,18 @@ static void handle_incoming_and_exit(const len_and_sockaddr *fromAddr)
 	/* NB: urlcopy ptr is never changed after this */
 
 	/* Extract url args if present */
-	g_query = strchr(urlcopy, '?');
-	if (g_query)
-		*g_query++ = '\0';
-
-	/* Decode URL escape sequences */
-	tptr = percent_decode_in_place(urlcopy, /*strict:*/ 1);
-	if (tptr == NULL)
+	/* Decode URL escape sequences, find url args if present */
+	tptr = path_decode_in_place(urlcopy);
+	if (!tptr)
 		send_headers_and_exit(HTTP_BAD_REQUEST);
-	if (tptr == urlcopy + 1) {
-		/* '/' or NUL is encoded */
-		send_headers_and_exit(HTTP_NOT_FOUND);
+	g_query = NULL;
+	if (*tptr == '?') {
+		*tptr++ = '\0';
+		g_query = tptr;
 	}
 
-	/* Canonicalize path */
-	/* Algorithm stolen from libbb bb_simplify_path(),
-	 * but don't strdup, retain trailing slash, protect root */
-	urlp = tptr = urlcopy;
-	while (1) {
-		if (*urlp == '/') {
-			/* skip duplicate (or initial) slash */
-			if (*tptr == '/') {
-				goto next_char;
-			}
-			if (*tptr == '.') {
-				if (tptr[1] == '.' && (tptr[2] == '/' || tptr[2] == '\0')) {
-					/* "..": be careful */
-					/* protect root */
-					if (urlp == urlcopy)
-						send_headers_and_exit(HTTP_BAD_REQUEST);
-					/* omit previous dir */
-					while (*--urlp != '/')
-						continue;
-					/* skip to "./" or ".<NUL>" */
-					tptr++;
-				}
-				if (tptr[1] == '/' || tptr[1] == '\0') {
-					/* skip extra "/./" */
-					goto next_char;
-				}
-			}
-		}
-		*++urlp = *tptr;
-		if (*tptr == '\0')
-			break;
- next_char:
-		tptr++;
-	}
+	/* (path_decode_in_place() also canonicalized it: no "//", "/./", "/../") */
+	urlp = urlcopy + strlen(urlcopy); /* end of path */
 
 	/* Log it */
 	if (VERBOSE_2)
@@ -2874,13 +2835,19 @@ static void mini_httpd(int server_socket)
 	countdown = G.conn_limit;
 	while (1) {
 		int n;
-		len_and_sockaddr fromAddr;
+		len_and_sockaddr_large fromAddr;
 
 		if (G.children_fd > 0 && --countdown < 0)
 			countdown = throttle_if_conn_limit();
 
 		/* Wait for connections... */
-		fromAddr.len = LSA_SIZEOF_SA;
+// len_and_sockaddr is big enough for IPv4/6. For the usual unnamed
+// AF_UNIX sockets, linux returns len = 2 here - the sockaddr is only
+// 16-bit sa_family + zero-byte empty peer's name.
+// But _named_ AF_UNIX sockets exist: client can bind its socket
+// before connecting to us (!!). Guard against this
+// by using len_and_sockaddr_large type for "peer" variable.
+		fromAddr.len = sizeof(fromAddr.u);
 		n = accept(0, &fromAddr.u.sa, &fromAddr.len);
 		if (n < 0)
 			continue;
@@ -2971,12 +2938,12 @@ static void mini_httpd_nommu(int server_socket, int argc, char **argv)
 static void mini_httpd_inetd(void) NORETURN;
 static void mini_httpd_inetd(void)
 {
-	len_and_sockaddr fromAddr;
+	len_and_sockaddr_large fromAddr;
 
 	signal(SIGALRM, sigalrm_handler);
 
 	memset(&fromAddr, 0, sizeof(fromAddr));
-	fromAddr.len = LSA_SIZEOF_SA;
+	fromAddr.len = sizeof(fromAddr.u);
 	/* NB: can fail if user runs it by hand and types in http cmds */
 	getpeername(0, &fromAddr.u.sa, &fromAddr.len);
 	handle_incoming_and_exit(&fromAddr);
@@ -3068,7 +3035,9 @@ int httpd_main(int argc UNUSED_PARAM, char **argv)
 			, &verbose
 		);
 	if (opt & OPT_DECODE_URL) {
-		fputs_stdout(percent_decode_in_place(url_for_decode, /*strict:*/ 0));
+		/* Form data: '+' is space. Before %xx decoding: "%2B" is '+' */
+		replace_char(url_for_decode, '+', ' ');
+		fputs_stdout(percent_decode_in_place(url_for_decode));
 		return 0;
 	}
 #if ENABLE_FEATURE_HTTPD_ENCODE_URL_STR

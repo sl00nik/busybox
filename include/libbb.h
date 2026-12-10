@@ -43,6 +43,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -724,26 +725,58 @@ struct connection;
 typedef struct ioloop_state {
 	struct connection *conns;
 	unsigned flags;
+	/* Set to < UINT_MAX if you want to exit the loop on inactivity N usec */
 	unsigned max_timeout;
-	unsigned current_iteration_timeout;
-	unsigned last_timeout;
-	int (*pre_poll_callback)(struct ioloop_state*);
+	unsigned flows_with_deadlines;
+#if ENABLE_FEATURE_IOLOOP_EPOLL
+	int epoll_fd;           /* 0: not created yet */
+	int batch_cnt;          /* events being dispatched by ioloop_run(): */
+	void *batch;            /* struct epoll_event[batch_cnt], or NULL */
+#else
 	/* select() fd sets, sized to fit the largest fd seen so far.
-	 * One allocation: [rdbits: N longs][wrbits: N longs], N = wrbits - rdbits.
-	 * Both NULL initially (N = 0).
+	 * One allocation: [rdbits: N longs][wrbits: N longs]
+	 * NULL initially. (fdbytes = N * sizeof(long) = 0).
 	 */
-	unsigned long *rdbits, *wrbits;
+	unsigned fdbytes;
+	unsigned long *rdbits;
+#endif
 } ioloop_state_t;
 
-#define STRUCT_CONNECTION \
-	struct connection *next; \
-	ioloop_state_t *io; \
+/* A conn has two flows of data: f12 and f21 ("from 1 to 2" and back).
+ * Each flow is like a unidirectional connection: it reads its read_fd
+ * and writes its write_fd. The flows can share fds: e.g. telnetd's
+ * f12 reads socket and writes pty, f21 reads pty and writes socket.
+ * One-directional conns leave f21's fds at -1 (and its callbacks NULL).
+ * An fd may be used only by one conn (but by both its flows).
+ * Callbacks get the conn ("this"), not the flow;
+ * they return < 0 if they freed the conn.
+ */
+#define STRUCT_FLOW \
 	int read_fd; \
 	int write_fd; \
-	int (*should_poll_read_fd)(void *this); \
-	int (*should_poll_write_fd)(void *this); \
+	/* Current polling status, changed by ioloop_want_read/write() */ \
+	smallint polling_for_read; \
+	smallint polling_for_write; \
+	smallint has_deadline; \
+	unsigned deadline_us; \
 	int (*read)(void *this); \
 	int (*write)(void *this); \
+	int (*timeout)(void *this); \
+
+typedef struct ioloop_flow {
+	STRUCT_FLOW
+} ioloop_flow_t;
+
+/* The list of conns is doubly-linked: ioloop_remove_conn() is O(1)
+ * (matters for servers with many short-lived conns).
+ * pprev points to the previous conn's "next", or to io->conns.
+ */
+#define STRUCT_CONNECTION \
+	struct connection *next; \
+	struct connection **pprev; \
+	ioloop_state_t *io; \
+	ioloop_flow_t f12; \
+	ioloop_flow_t f21; \
 
 typedef struct connection {
 	STRUCT_CONNECTION
@@ -754,6 +787,7 @@ static ALWAYS_INLINE void free_connection(connection_t *conn)
 	free(conn);
 }
 
+/* Close all fds of the conn (each only once, even if shared by flows) */
 void FAST_FUNC conn_close_fds(connection_t *conn);
 void FAST_FUNC conn_close_fds_remove_and_free(connection_t *conn);
 static ALWAYS_INLINE ioloop_state_t *new_ioloop_state(void)
@@ -761,19 +795,56 @@ static ALWAYS_INLINE ioloop_state_t *new_ioloop_state(void)
 	ioloop_state_t *io = xzalloc(sizeof(*io));
 	return io;
 }
+#if ENABLE_FEATURE_IOLOOP_EPOLL
+void FAST_FUNC free_ioloop_state(ioloop_state_t *io);
+#else
 static ALWAYS_INLINE void free_ioloop_state(ioloop_state_t *io)
 {
 	free(io->rdbits); /* frees wrbits too */
 	free(io);
 }
-static ALWAYS_INLINE void ioloop_decrease_current_timeout(ioloop_state_t *io, unsigned n)
-{
-	if (io->current_iteration_timeout > n)
-		io->current_iteration_timeout = n;
-}
+#endif
 
+/* Allocate a conn (size: of user's struct starting with STRUCT_CONNECTION):
+ * zero-filled, but all fds are -1 (0 is a valid fd!)
+ */
+void* FAST_FUNC new_ioloop_connection(unsigned size);
+/* For conns allocated otherwise (e.g. malloc, to not die on OOM):
+ * STRUCT_CONNECTION part must be zeroed, this sets all fds to -1 */
+void FAST_FUNC ioloop_init_connection(void *conn);
 void FAST_FUNC ioloop_insert_conn(ioloop_state_t *io, connection_t *conn);
 void FAST_FUNC ioloop_remove_conn(ioloop_state_t *io, connection_t *conn);
+/* "conn" parameters are void*, like "this" in callbacks:
+ * user conn types (which start with STRUCT_CONNECTION) need no casts.
+ */
+/* on: 0 - stop polling, 1 - poll.
+ * want_read(on=2): poll, and if several processes poll this fd, wake only one
+ * (EPOLLEXCLUSIVE with FEATURE_IOLOOP_EPOLL, else same as 1). For listening
+ * sockets shared by worker processes. Such fd can't be polled for writing.
+ */
+void FAST_FUNC ioloop_want_read12(void *conn, int on);
+void FAST_FUNC ioloop_want_read21(void *conn, int on);
+void FAST_FUNC ioloop_want_write12(void *conn, int on);
+void FAST_FUNC ioloop_want_write21(void *conn, int on);
+void FAST_FUNC ioloop_set_timer12(void *conn, unsigned usec);
+void FAST_FUNC ioloop_set_timer21(void *conn, unsigned usec);
+/* The flow is done with its read_fd / write_fd: stop polling it,
+ * close it unless the other flow still uses it, set it to -1.
+ * Returns 1 if the conn has no fds left (caller may remove+free it).
+ */
+int FAST_FUNC ioloop_flow12_drop_read_fd(void *conn);
+int FAST_FUNC ioloop_flow21_drop_read_fd(void *conn);
+int FAST_FUNC ioloop_flow12_drop_write_fd(void *conn);
+int FAST_FUNC ioloop_flow21_drop_write_fd(void *conn);
+int FAST_FUNC ioloop_flow12_drop_fds(void *conn);
+int FAST_FUNC ioloop_flow21_drop_fds(void *conn);
+/* Same, but the fd is not owned by the conn (e.g. stdin/stdout): don't close it */
+int FAST_FUNC ioloop_flow12_forget_read_fd(void *conn);
+int FAST_FUNC ioloop_flow21_forget_read_fd(void *conn);
+int FAST_FUNC ioloop_flow12_forget_write_fd(void *conn);
+int FAST_FUNC ioloop_flow21_forget_write_fd(void *conn);
+/* Constant for -T SECONDS option parsing: cap the value to be less that this: */
+#define IOLOOP_TIMER_MAX_SEC (int)(INT_MAX / 1000000 - 1)
 enum {
 	IOLOOP_FLAG_EXIT_IF_TIMEOUT = (1 << 0),
 	IOLOOP_FLAG_EXIT_IF_EINTR   = (1 << 1),
@@ -853,6 +924,20 @@ typedef struct len_and_sockaddr {
 #endif
 	} u;
 } len_and_sockaddr;
+/* Rarely used larger type which can also hold a full AF_UNIX sockaddr */
+typedef struct len_and_sockaddr_large {
+	socklen_t len;
+	union {
+		struct sockaddr sa;
+		struct sockaddr_in sin;
+#if ENABLE_FEATURE_IPV6
+		struct sockaddr_in6 sin6;
+#endif
+#if ENABLE_FEATURE_UNIX_LOCAL
+		struct sockaddr_un sun;
+#endif
+	} u;
+} len_and_sockaddr_large;
 enum {
 	LSA_LEN_SIZE = offsetof(len_and_sockaddr, u),
 	LSA_SIZEOF_SA = sizeof(
@@ -2189,6 +2274,7 @@ int read_line_input(const char* prompt, char* command, int maxsize) FAST_FUNC;
 #endif
 
 unsigned long* FAST_FUNC get_malloc_cpu_affinity(int pid, unsigned *sz);
+unsigned FAST_FUNC count_allowed_cpus(void);
 
 #ifndef COMM_LEN
 # ifdef TASK_COMM_LEN
@@ -2294,13 +2380,17 @@ unsigned long long FAST_FUNC fast_strtoull_16(char **endptr);
 char* FAST_FUNC skip_fields(char *str, int count);
 
 
-/* Use strict=1 if you process input from untrusted source:
- * it will return NULL on invalid %xx (bad hex chars)
- * and str + 1 if decoded char is / or NUL.
- * In non-strict mode, it always succeeds (returns str),
- * and also it additionally decoded '+' to space.
+/* Decodes %xx, leaves invalid %xx as is, always succeeds (returns str).
+ * Does not decode '+' to space (form data needs it: do it before calling).
  */
-char *percent_decode_in_place(char *str, int strict) FAST_FUNC;
+char *percent_decode_in_place(char *str) FAST_FUNC;
+/* Always strict, for URL paths. Decodes up to the first '?' or NUL,
+ * collapses "//" and "/./", resolves "/../"; returns pointer
+ * to the '?' or NUL (path may be unterminated there: do "*ret = '\0'").
+ * Returns NULL if str[0] is not '/', on invalid %xx, if decoded char
+ * is '/', DEL or a control char (incl. NUL), or if ".." goes above root.
+ */
+char *path_decode_in_place(char *str) FAST_FUNC;
 
 
 extern const char bb_uuenc_tbl_base64[] ALIGN1;
