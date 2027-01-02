@@ -25,13 +25,15 @@
 // Usually enabled. You can disable some of them to force only
 // specific ciphers to be advertized to server.
 // (this would not exclude code to handle disabled ciphers, no code size win)
-#define ALLOW_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256       1
-#define ALLOW_ECDHE_RSA_WITH_AES_128_CBC_SHA256         1
-#define ALLOW_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256       1
-#define ALLOW_ECDHE_RSA_WITH_AES_128_GCM_SHA256         1
-#define ALLOW_RSA_WITH_AES_128_CBC_SHA256       1
-#define ALLOW_RSA_WITH_AES_256_CBC_SHA256       1
-#define ALLOW_RSA_WITH_AES_128_GCM_SHA256       1
+#define ALLOW_CBC                                       1
+#define ALLOW_GCM                                       1
+#define ALLOW_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256       ALLOW_CBC
+#define ALLOW_ECDHE_RSA_WITH_AES_128_CBC_SHA256         ALLOW_CBC
+#define ALLOW_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256       ALLOW_GCM
+#define ALLOW_ECDHE_RSA_WITH_AES_128_GCM_SHA256         ALLOW_GCM
+#define ALLOW_RSA_WITH_AES_128_CBC_SHA256               ALLOW_CBC
+#define ALLOW_RSA_WITH_AES_256_CBC_SHA256               ALLOW_CBC
+#define ALLOW_RSA_WITH_AES_128_GCM_SHA256               ALLOW_GCM
 #define ALLOW_CURVE_P256        1
 #define ALLOW_CURVE_X25519      1
 
@@ -67,6 +69,50 @@
 # define dbg_der(...) bb_error_msg(__VA_ARGS__)
 #else
 # define dbg_der(...) ((void)0)
+#endif
+
+
+// This needs to go to libbb?
+
+#if BB_UNALIGNED_MEMACCESS_OK
+# define memcmp16_au(a,b) memcmp16_aa(a,b)
+static long memcmp16_aa(const void *aa, const void *bb)
+{
+#if defined(__SSE__)
+	// any x86_64 has it... what SSE has NOT got
+	// is a way to compare two operands for equality in less than 3 uops
+	// pcmpeqb xmm0,xmm1; pmovmskb xmm1,eax; cmp 0xffff; je - NOOOOOO
+	// I would rather... cmpsq; je; cmpsq; je ?
+#endif
+	long r;
+	const long *a = aa;
+	const long *b = bb;
+	r = a[0] ^ b[0];
+#if LONG_MAX <= 0x7fffffffffffffff
+	r |= a[1] ^ b[1];
+# if LONG_MAX == 0x7fffffff
+	r |= a[2] ^ b[2];
+	r |= a[3] ^ b[3];
+# endif
+#endif
+	return r;
+}
+#else // !BB_UNALIGNED_MEMACCESS_OK
+static long memcmp16_au(const void *aa, const void *bb)
+{
+	long r;
+	const long *a = aa;
+	const long *b = bb;
+	r = a[0] ^ get_unaligned_long(&b[0]);
+# if LONG_MAX <= 0x7fffffffffffffff
+	r |= a[1] ^ get_unaligned_long(&b[1]);
+#  if LONG_MAX == 0x7fffffff
+	r |= a[2] ^ get_unaligned_long(&b[2]);
+	r |= a[3] ^ get_unaligned_long(&b[3]);
+#  endif
+# endif
+	return r;
+}
 #endif
 
 
@@ -1000,8 +1046,6 @@ static void twrite_encrypted_aesgcm(tls_state_t *tls, unsigned size, unsigned ty
 	uint8_t authtag[AES_BLOCK_SIZE] ALIGNED_long; //[16]
 	uint8_t *buf;
 	struct record_hdr *xhdr;
-	unsigned remaining;
-	unsigned cnt;
 	uint64_t t64;
 
 	buf = tls->outbuf + OUTBUF_PFX; /* see above for the byte it points to */
@@ -1025,26 +1069,32 @@ static void twrite_encrypted_aesgcm(tls_state_t *tls, unsigned size, unsigned ty
 	/* seq64 is not used later in this func, can increment here */
 	tls->write_seq64_be = SWAP_BE64(1 + SWAP_BE64(t64));
 
-	cnt = 1;
-	remaining = size;
-	while (remaining != 0) {
-		unsigned n;
-
-		cnt++;
-		COUNTER(nonce) = htonl(cnt); /* yes, first cnt here is 2 (!) */
-		aes_encrypt_one_block(&tls->aes_encrypt, nonce, scratch);
-		if (remaining >= AES_BLOCK_SIZE) {
-			n = AES_BLOCK_SIZE;
-			xorbuf_AES_BLOCK_SIZE(buf, scratch);
-		} else {
-			n = remaining;
-			xorbuf(buf, scratch, n);
+	if (!ENABLE_FEATURE_TLS_UNROLL_CTR) {
+		unsigned remaining = size;
+		unsigned cnt = 1;
+		while (remaining != 0) {
+			unsigned n;
+			cnt++;
+			COUNTER(nonce) = htonl(cnt); // yes, first cnt here is 2 (!)
+			aes_encrypt_one_block(&tls->aes_encrypt, nonce, scratch);
+			if (remaining >= AES_BLOCK_SIZE) {
+				n = AES_BLOCK_SIZE;
+				xorbuf_AES_BLOCK_SIZE(buf, scratch);
+			} else {
+				n = remaining;
+				xorbuf(buf, scratch, n);
+			}
+			buf += n;
+			remaining -= n;
 		}
-		buf += n;
-		remaining -= n;
+	} else {
+		// yes, first counter used for data is 2 (!)
+		COUNTER(nonce) = htonl(2);
+		aes_ctr_crypt(&tls->aes_encrypt, nonce, buf, size, buf);
+		buf += size;
 	}
 
-	aesgcm_GHASH(tls->H, aad, /*sizeof(aad),*/ tls->outbuf + OUTBUF_PFX, size, authtag /*, sizeof(authtag)*/);
+	aesgcm_GHASH(tls->H_tx, aad, /*sizeof(aad),*/ tls->outbuf + OUTBUF_PFX, size, authtag /*, sizeof(authtag)*/);
 	COUNTER(nonce) = htonl(1);
 	aes_encrypt_one_block(&tls->aes_encrypt, nonce, scratch);
 	xorbuf_aligned_AES_BLOCK_SIZE(authtag, scratch);
@@ -1164,45 +1214,62 @@ static const char *alert_text(int code)
 static void tls_aesgcm_decrypt(tls_state_t *tls, uint8_t *buf, int size)
 {
 #define COUNTER(v) (*(uint32_t*)(v + 12))
-
-	//uint8_t aad[13 + 3] ALIGNED_long; /* +3 creates [16] buffer, simplifying GHASH() */
+	uint8_t aad[13 + 3] ALIGNED_long; /* +3 creates [16] buffer, simplifying GHASH() */
 	uint8_t nonce[12 + 4] ALIGNED_long; /* +4 creates space for AES block counter */
+	uint8_t authtag[AES_BLOCK_SIZE] ALIGNED_long; //[16]
 	uint8_t scratch[AES_BLOCK_SIZE] ALIGNED_long; //[16]
-	//uint8_t authtag[AES_BLOCK_SIZE] ALIGNED_long; //[16]
-	unsigned remaining;
-	unsigned cnt;
 
-	//memcpy(aad, buf, 8);
-	//aad[8] = type;
-	//aad[9] = TLS_MAJ;
-	//aad[10] = TLS_MIN;
-	//aad[11] = size >> 8;
-	///* set aad[12], and clear aad[13..15] */
-	//COUNTER(aad) = SWAP_LE32(size & 0xff);
+	// AAD = seq(8) | type(1) | ver(2) | len(2), zero-padded to [16].
+	// NB: AAD's seq is the actual record sequence number, NOT the
+	// 8-byte explicit nonce: e.g. OpenSSL uses random nonces there.
+	// The 5-byte record header is just before buf.
+	move_to_unaligned64(aad, tls->read_seq64_be);
+	aad[8] = buf[-5]; // record type
+	aad[9] = buf[-4]; // proto_maj
+	aad[10] = buf[-3]; // proto_min
+	aad[11] = size >> 8;
+	// set aad[12], and clear aad[13..15]
+	COUNTER(aad) = SWAP_LE32(size & 0xff);
 
 	memcpy(nonce,     tls->peer_write_IV, 4);
 	memcpy(nonce + 4, buf, 8);
 
-	cnt = 1;
-	remaining = size;
-	while (remaining != 0) {
-		unsigned n;
+	// Verify the tag before any decrypted byte is used.
+	// GHASH covers the ciphertext, therefore it must run
+	// before decryption moves data down over the nonce.
+	// The 16-byte received tag is at buf + 8 + size.
+	aesgcm_GHASH(tls->H_rx, aad, buf + 8, size, authtag);
+	COUNTER(nonce) = htonl(1);
+	aes_encrypt_one_block(&tls->aes_decrypt, nonce, scratch);
+	xorbuf_aligned_AES_BLOCK_SIZE(authtag, scratch);
+	if (memcmp16_au(authtag, buf + 8 + size) != 0)
+		tls_error_msg_and_die("GCM: bad record mac");
 
-		cnt++;
-		COUNTER(nonce) = htonl(cnt); /* yes, first cnt here is 2 (!) */
-		aes_encrypt_one_block(&tls->aes_decrypt, nonce, scratch);
-		n = remaining > AES_BLOCK_SIZE ? AES_BLOCK_SIZE : remaining;
-		xorbuf_3(buf, scratch, buf + 8, n);
-		buf += n;
-		remaining -= n;
+	if (!ENABLE_FEATURE_TLS_UNROLL_CTR) {
+		unsigned cnt;
+		unsigned remaining;
+		cnt = 1;
+		remaining = size;
+		while (remaining != 0) {
+			unsigned n;
+			cnt++;
+			COUNTER(nonce) = htonl(cnt); // yes, first cnt here is 2 (!)
+			aes_encrypt_one_block(&tls->aes_decrypt, nonce, scratch);
+			n = remaining > AES_BLOCK_SIZE ? AES_BLOCK_SIZE : remaining;
+			xorbuf_3(buf, scratch, buf + 8, n);
+			buf += n;
+			remaining -= n;
+		}
+	} else {
+		// yes, first counter used for data is 2 (!)
+		COUNTER(nonce) = htonl(2);
+		// decrypt ciphertext from buf+8 into buf,
+		// over the 8-byte explicit nonce
+		aes_ctr_crypt(&tls->aes_decrypt, nonce, buf + 8, size, buf);
 	}
 
-	//aesgcm_GHASH(tls->H, aad, tls->inbuf + RECHDR_LEN, size, authtag);
-	//COUNTER(nonce) = htonl(1);
-	//aes_encrypt_one_block(&tls->aes_encrypt, nonce, scratch);
-	//xorbuf_aligned_AES_BLOCK_SIZE(authtag, scratch);
-
-	//memcmp(buf, authtag, sizeof(authtag)) || DIE("HASH DOES NOT MATCH!");
+	// advance the record sequence number
+	tls->read_seq64_be = SWAP_BE64(1 + SWAP_BE64(tls->read_seq64_be));
 #undef COUNTER
 }
 
@@ -1270,7 +1337,7 @@ static int tls_process_buffered_record(tls_state_t *tls, const char *expected)
 			/* AESGCM */
 			uint8_t *p = tls->inbuf + RECHDR_LEN;
 
-			sz -= 8 + AES_BLOCK_SIZE; /* we will overwrite nonce, drop hash */
+			sz -= 8 + AES_BLOCK_SIZE; /* we will overwrite nonce; the 16-byte tag stays at p + 8 + sz, verified inside */
 			tls_aesgcm_decrypt(tls, p, sz);
 			dbg("encrypted size:%u", sz);
 		} else
@@ -1331,7 +1398,7 @@ static int tls_process_buffered_record(tls_state_t *tls, const char *expected)
 			goto again;
 		}
 		/* p[0] not 1 or 2: not defined in protocol */
-		dbg("got unknown alert class %u", szp[0]);
+		dbg("got unknown alert class %u", p[0]);
 //TODO: die instead?
 		return TLS_EOF;
 	}
@@ -2177,12 +2244,16 @@ static void derive_master_secret_and_keys(tls_state_t *tls, uint8_t *premaster, 
 
 static void initialize_aes_keys(tls_state_t *tls)
 {
-	uint8_t iv[AES_BLOCK_SIZE];
 	aes_setkey(&tls->aes_decrypt, tls->peer_write_key, tls->key_size);
 	aes_setkey(&tls->aes_encrypt, tls->our_write_key, tls->key_size);
-	if (1) { //if AESGCM
+	if (tls->flags & ENCRYPTION_AESGCM) {
+		uint8_t iv[AES_BLOCK_SIZE];
 		memset(iv, 0, AES_BLOCK_SIZE);
-		aes_encrypt_one_block(&tls->aes_encrypt, iv, tls->H);
+		// GHASH keys, one per direction: E_key(0) (RFC 5288)
+		aes_encrypt_one_block(&tls->aes_encrypt, iv, tls->H_tx);
+		aes_encrypt_one_block(&tls->aes_decrypt, iv, tls->H_rx);
+		// On x86 with PCLMUL, bit-inverts bytes in H_tx/rx
+		aesgcm_arch_init(tls);
 	}
 }
 
@@ -2412,6 +2483,14 @@ static int get_finished(tls_state_t *tls, const char *expected)
 	 * PRF(master_secret, "client finished"/"server finished", SHA256(handshake_messages))
 	 */
 	return 0;
+}
+
+tls_state_t FAST_FUNC *new_tls_state(void)
+{
+#if X86_AES || X86_PCLMUL
+	detect_x86();
+#endif
+	return xzalloc(sizeof(tls_state_t));
 }
 
 void FAST_FUNC tls_handshake(tls_state_t *tls, const char *sni)
